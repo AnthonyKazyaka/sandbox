@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#14171c">
+    <title>Phone Trackpad</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <header>
+        <p id="status" role="status" data-state="connecting">Connecting…</p>
+        <button id="fullscreen" type="button">Full screen</button>
+        <button id="settings-toggle" type="button" aria-expanded="false" aria-controls="settings">Settings</button>
+    </header>
+
+    <form id="settings" hidden>
+        <label>Pointer speed <input id="speed" type="range" min="0.5" max="6" step="0.25"></label>
+        <label>Scroll speed <input id="scroll-speed" type="range" min="0.25" max="3" step="0.25"></label>
+        <label class="check"><input id="natural" type="checkbox"> Content follows your fingers</label>
+    </form>
+
+    <main>
+        <div id="pad" aria-label="Trackpad">
+            <p id="hint">Drag to move · Tap to click<br>Tap, then touch again and drag to hold<br>Two fingers to scroll or right-click</p>
+        </div>
+        <div id="buttons">
+            <button type="button" data-button="l">Left</button>
+            <button type="button" data-button="r">Right</button>
+        </div>
+    </main>
+
+    <form id="pairing" hidden>
+        <label for="code">Pairing code</label>
+        <p id="pairing-message">Enter the 6 digits shown in the trackpad window on your PC.</p>
+        <input id="code" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" required>
+        <button type="submit">Pair</button>
+    </form>
+
+    <script type="module" src="app.js"></script>
+</body>
+</html>

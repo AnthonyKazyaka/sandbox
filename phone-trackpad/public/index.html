@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <meta name="theme-color" content="#14171c">
     <title>Phone Trackpad</title>
     <link rel="icon" href="data:,">
@@ -27,7 +27,33 @@
         </div>
         <div id="buttons">
             <button type="button" data-button="l">Left</button>
+            <button id="keyboard-toggle" type="button" aria-expanded="false" aria-controls="keyboard">Keyboard</button>
             <button type="button" data-button="r">Right</button>
+        </div>
+        <div id="keyboard" hidden>
+            <div id="keys">
+                <button type="button" data-key="esc">Esc</button>
+                <button type="button" data-key="tab">Tab</button>
+                <button type="button" data-key="home">Home</button>
+                <button type="button" data-key="up" aria-label="Up arrow">↑</button>
+                <button type="button" data-key="end">End</button>
+                <button type="button" data-modifier="ctrl" aria-pressed="false">Ctrl</button>
+                <button type="button" data-modifier="shift" aria-pressed="false">Shift</button>
+                <button type="button" data-key="left" aria-label="Left arrow">←</button>
+                <button type="button" data-key="down" aria-label="Down arrow">↓</button>
+                <button type="button" data-key="right" aria-label="Right arrow">→</button>
+                <button type="button" data-modifier="alt" aria-pressed="false">Alt</button>
+                <button type="button" data-modifier="win" aria-pressed="false">Win</button>
+                <button type="button" data-key="delete">Del</button>
+                <button type="button" data-key="enter">Enter</button>
+                <button id="keyboard-hide" type="button">Hide</button>
+            </div>
+            <div id="entry">
+                <textarea id="typed" rows="1" aria-label="Type on the PC" autocapitalize="none" autocomplete="off"></textarea>
+                <input id="password" type="password" aria-label="Password to type on the PC" placeholder="Sent when you tap Send" autocomplete="off" hidden>
+                <button id="password-send" type="button" hidden>Send</button>
+                <button id="password-toggle" type="button" aria-pressed="false">Password</button>
+            </div>
         </div>
     </main>
 

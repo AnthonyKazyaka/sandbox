@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { pairingPanel } from '../../phone-trackpad/panel.js';
+import { pairingPanel, setupPanel } from '../../phone-trackpad/panel.js';
 import { encodeQr, renderQr } from '../../phone-trackpad/qr.js';
 
 const LINK = 'http://192.168.1.50:8770/#123456';
@@ -37,19 +37,30 @@ test('the terminal drawing shows every module inside a white margin', () => {
   }));
 });
 
-test('the panel fits the terminal: side by side when wide, stacked when narrow, plain when piped', () => {
+test('the pairing panel fits the terminal: side by side when wide, stacked when narrow, plain when piped', () => {
   const options = { addresses: ['192.168.1.50', '10.0.0.2'], port: 8770, code: '012345' };
   const height = columns => {
     const lines = plain(pairingPanel({ ...options, columns })).split('\n');
     assert.ok(Math.max(...lines.map(l => l.length)) <= columns, `fits ${columns} columns`);
-    for (const part of ['http://192.168.1.50:8770', 'http://10.0.0.2:8770', '012345']) {
+    for (const part of ['https://192.168.1.50:8770', 'https://10.0.0.2:8770', '012345']) {
       assert.ok(lines.some(l => l.includes(part)), part);
     }
     return lines.length;
   };
-  assert.equal(height(80), 15);
+  assert.equal(height(80), 17);
   assert.ok(height(50) > 20);
   assert.equal(pairingPanel(options),
-    'Open on your phone: http://192.168.1.50:8770 or http://10.0.0.2:8770\nPairing code: 012345');
-  assert.match(pairingPanel({ ...options, addresses: [] }), /No local network/);
+    'Open on your phone: https://192.168.1.50:8770 or https://10.0.0.2:8770\nPairing code: 012345');
+});
+
+test('the setup panel shows the whole fingerprint', () => {
+  const fingerprint = Array.from({ length: 32 }, (_, i) => (i + 100).toString(16).toUpperCase()).join(':');
+  const options = { address: '192.168.1.50', port: 8770, fingerprint };
+  for (const columns of [80, 50]) {
+    const text = plain(setupPanel({ ...options, columns }));
+    assert.ok(Math.max(...text.split('\n').map(l => l.length)) <= columns, `fits ${columns} columns`);
+    assert.equal(text.match(/(?:[\dA-F]{2}:){7}[\dA-F]{2}:?/g).join(''), fingerprint);
+    assert.ok(text.includes('http://192.168.1.50:8770'));
+  }
+  assert.ok(setupPanel(options).includes(fingerprint));
 });

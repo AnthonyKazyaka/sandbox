@@ -6,15 +6,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { launchBrowser, newContext, trackErrors } from '../helpers/browser.js';
+import { createIdentity } from '../../phone-trackpad/certificate.js';
 import { createTrackpadServer } from '../../phone-trackpad/server.js';
 
+const identity = createIdentity({ addresses: ['127.0.0.1'], label: 'test' });
 let browser, dir, trackpad, port, injected, context, page, errors, cdp;
 before(async () => { browser = await launchBrowser(); });
 after(async () => { await browser?.close(); });
 
 async function startServer(onPort = 0) {
   trackpad = createTrackpadServer({
-    inject: line => injected.push(line), dataFile: path.join(dir, 'devices.json'), log: () => {},
+    inject: line => injected.push(line), identity, dataFile: path.join(dir, 'devices.json'), log: () => {},
   });
   port = await trackpad.listen(onPort, '127.0.0.1');
 }
@@ -23,11 +25,14 @@ beforeEach(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trackpad-'));
   injected = [];
   await startServer();
-  context = await newContext(browser, { viewport: { width: 390, height: 780 }, hasTouch: true, isMobile: true });
+  // The certificate itself is checked in the unit tests; here the browser does not have it installed.
+  context = await newContext(browser, {
+    viewport: { width: 390, height: 780 }, hasTouch: true, isMobile: true, ignoreHTTPSErrors: true,
+  });
   page = await context.newPage();
   errors = trackErrors(page);
   cdp = await context.newCDPSession(page);
-  await page.goto(`http://127.0.0.1:${port}/`);
+  await page.goto(`https://127.0.0.1:${port}/`);
   await page.fill('#code', trackpad.pairingCode);
   await page.click('#pairing button');
   await page.waitForSelector('#status[data-state=connected]');
@@ -106,13 +111,13 @@ test('reconnects by itself after the PC server restarts, without pairing again',
 });
 
 test('the QR link pairs in one step, and an old one still opens the page on a paired phone', async () => {
-  const link = () => `http://127.0.0.1:${port}/#${trackpad.pairingCode}`;
-  const devices = () => JSON.parse(fs.readFileSync(path.join(dir, 'devices.json'), 'utf8')).length;
+  const link = () => `https://127.0.0.1:${port}/#${trackpad.pairingCode}`;
+  const devices = () => JSON.parse(fs.readFileSync(path.join(dir, 'devices.json'), 'utf8')).devices.length;
   const open = async url => {
     await page.goto('about:blank');
     await page.goto(url);
     await page.waitForSelector('#status[data-state=connected]');
-    assert.equal(page.url(), `http://127.0.0.1:${port}/`, 'the code is removed from the address');
+    assert.equal(page.url(), `https://127.0.0.1:${port}/`, 'the code is removed from the address');
   };
   await page.evaluate(() => localStorage.clear());
   const first = link();
@@ -137,5 +142,127 @@ test('a wrong code explains itself, and settings survive a reload', async () => 
   await page.reload();
   await page.fill('#code', trackpad.pairingCode === '000000' ? '111111' : '000000');
   await page.click('#pairing button');
-  await page.waitForFunction(() => /didn’t match/.test(document.getElementById('pairing-message').textContent));
+  await page.locator('#pairing-message', { hasText: 'didn’t match' }).waitFor();
+});
+
+test('typing on the phone types on the PC, including corrections and Backspace in an empty field', async () => {
+  const typing = () => injected.filter(l => /^[tk] /.test(l));
+  const expect = async (lines, what) => {
+    await until(() => typing().length >= lines.length, what);
+    assert.deepEqual(typing(), lines);
+    injected.length = 0;
+  };
+  // What an Android keyboard does: compose a word, then replace it with its correction.
+  const compose = text => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+
+  await page.tap('#keyboard-toggle');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'typed');
+  await compose('t');
+  await compose('te');
+  await compose('teh');
+  await cdp.send('Input.insertText', { text: 'the ' });
+  await expect(['t t', 't e', 't h', 'k backspace - 2', 't he '], 'the corrected word');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Backspace');
+  await expect(['t \\u000a', 'k backspace - 1', 'k backspace - 1'], 'Enter and Backspace');
+
+  // After a click the PC's cursor is elsewhere, so earlier text must not be corrected any more.
+  await page.keyboard.type('ab');
+  await touch('touchStart', [100, 200]);
+  await touch('touchEnd');
+  await until(() => presses().length === 2, 'the click');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'typed', 'the phone keyboard stays open');
+  await page.keyboard.press('Backspace');
+  await expect(['t a', 't b', 'k backspace - 1'], 'the text and Backspace');
+
+  await page.keyboard.insertText('x'.repeat(400));
+  await expect([150, 150, 100].map(n => `t ${'x'.repeat(n)}`), 'a long paste');
+});
+
+test('the key row sends keys and shortcuts, and repeats arrows while held', async () => {
+  await page.tap('#keyboard-toggle');
+  await page.tap('[data-modifier=ctrl]');
+  await page.keyboard.type('Cd'); // Only the next key is a shortcut.
+  await page.tap('[data-modifier=alt]');
+  await page.tap('[data-key=tab]');
+  await page.tap('[data-modifier=win]');
+  await page.tap('[data-modifier=win]');
+  await until(() => injected.length >= 4, 'the keys');
+  assert.deepEqual(injected, ['k c c 1', 't d', 'k tab a 1', 'k win - 1']);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'typed', 'the phone keyboard stays open');
+
+  injected.length = 0;
+  const box = await page.locator('[data-key=left]').boundingBox();
+  await touch('touchStart', [box.x + 10, box.y + 10]);
+  await until(() => injected.length >= 3, 'the repeats');
+  await touch('touchEnd');
+  await page.waitForTimeout(100);
+  const count = injected.length;
+  await page.waitForTimeout(200);
+  assert.equal(injected.length, count, 'letting go stops the repeats');
+  assert.ok(injected.every(l => l === 'k left - 1'));
+});
+
+test('a password is hidden, typed only on Send, and then forgotten', async () => {
+  await page.tap('#keyboard-toggle');
+  await page.tap('#password-toggle');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'password');
+  await page.keyboard.type('Pa55 wörd\\');
+  await page.setViewportSize({ width: 360, height: 430 });
+  const right = await page.locator('#password-toggle').evaluate(b => b.getBoundingClientRect().right);
+  assert.ok(right <= 360, 'everything fits a narrow phone');
+  assert.equal(await page.locator('#password').getAttribute('type'), 'password');
+  assert.deepEqual(injected, []);
+  await page.tap('#password-send');
+  await until(() => injected.length, 'the password');
+  assert.deepEqual(injected, ['t Pa55 w\\u00f6rd\\u005c']);
+  assert.equal(await page.locator('#password').inputValue(), '');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'typed');
+
+  await page.tap('#password-toggle');
+  await page.keyboard.type('changed my mind');
+  await page.tap('#password-toggle');
+  await page.keyboard.type('x');
+  await until(() => injected.length === 2, 'the next letter');
+  assert.equal(injected[1], 't x');
+  assert.equal(await page.locator('#password').inputValue(), '');
+});
+
+test('the setup page downloads the certificate and leads to the trackpad', async () => {
+  await page.goto(`http://127.0.0.1:${port}/`);
+  const [download] = await Promise.all([page.waitForEvent('download'), page.tap('a[download]')]);
+  assert.equal(download.suggestedFilename(), 'phone-trackpad.crt');
+  assert.equal(fs.readFileSync(await download.path(), 'utf8'), identity.ca);
+  await page.tap('li a[href="/open"]');
+  await page.waitForSelector('#status[data-state=connected]');
+  assert.equal(page.url(), `https://127.0.0.1:${port}/`);
+});
+
+test('the keys stay big enough to hit while the phone keyboard takes half the screen', async () => {
+  await page.tap('#keyboard-toggle');
+  const layout = () => page.evaluate(() => {
+    const boxes = [...document.querySelectorAll('#keys button')].map(b => b.getBoundingClientRect());
+    return {
+      rows: new Set(boxes.map(b => Math.round(b.top))).size,
+      width: Math.min(...boxes.map(b => b.width)),
+      height: Math.min(...boxes.map(b => b.height)),
+      pad: document.getElementById('pad').getBoundingClientRect().height,
+      overflow: document.getElementById('entry').getBoundingClientRect().bottom > innerHeight,
+    };
+  });
+  for (const [width, height] of [[360, 340], [390, 400], [412, 480]]) {
+    await page.setViewportSize({ width, height });
+    const { rows, overflow, ...size } = await layout();
+    assert.deepEqual([rows, overflow], [3, false], `${width} x ${height}`);
+    assert.ok(size.width >= 60 && size.height >= 44 && size.pad >= 100, JSON.stringify(size));
+  }
+  await page.setViewportSize({ width: 800, height: 200 });
+  const { rows, width, overflow } = await layout();
+  assert.deepEqual([rows, overflow], [1, false]);
+  assert.ok(width >= 44, `${width}`);
+
+  await page.tap('#keyboard-hide');
+  assert.equal(await page.locator('#keyboard').isVisible(), false);
+  assert.equal(await page.locator('#buttons').isVisible(), true);
 });

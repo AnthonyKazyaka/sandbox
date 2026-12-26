@@ -1,19 +1,25 @@
 // Phone Trackpad: serves the trackpad page to a phone and turns its touches into
-// mouse input on this PC. Run `node server.js` (or double-click start.cmd).
+// mouse and keyboard input on this PC. Run `node server.js` (or double-click start.cmd).
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { createServer as createNetServer } from 'node:net';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { pairingPanel } from './panel.js';
+import { fingerprint, loadIdentity, markInstalled } from './certificate.js';
+import { pairingPanel, setupPanel } from './panel.js';
 import { isWebSocketUpgrade, WebSocketConnection } from './websocket.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PORT = 8770;
-const DEFAULT_DATA_FILE = join(homedir(), '.phone-trackpad', 'devices.json');
+const DATA_DIR = join(homedir(), '.phone-trackpad');
+const DEFAULT_DATA_FILE = join(DATA_DIR, 'devices.json');
+const CERTIFICATE_FILE = join(DATA_DIR, 'certificate.json');
+const TLS_HANDSHAKE = 0x16; // The first byte of every HTTPS connection, and of no HTTP request.
 const MAX_WRONG_CODES = 5;
 const MAX_CONNECTIONS = 16;
 
@@ -23,7 +29,15 @@ const PAGES = {
     '/style.css': ['style.css', 'text/css; charset=utf-8'],
     '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
     '/gestures.js': ['gestures.js', 'text/javascript; charset=utf-8'],
+    '/typing.js': ['typing.js', 'text/javascript; charset=utf-8'],
 };
+
+// Over plain HTTP there is only what a phone needs before it trusts the certificate.
+const SETUP_PAGES = { '/': ['setup.html', 'text/html; charset=utf-8'], '/style.css': PAGES['/style.css'] };
+
+const KEYS = new Set(['enter', 'tab', 'backspace', 'delete', 'esc', 'left', 'up', 'right', 'down', 'home', 'end', 'win']);
+const MODIFIERS = { ctrl: 'c', alt: 'a', shift: 's', win: 'w' };
+const MAX_KEY_REPEAT = 5000;
 
 const sha256 = (text) => createHash('sha256').update(String(text)).digest();
 const sameSecret = (a, b) => timingSafeEqual(sha256(a), sha256(b));
@@ -35,7 +49,9 @@ class DeviceStore {
         this.devices = [];
         try {
             const saved = JSON.parse(readFileSync(file, 'utf8'));
-            if (Array.isArray(saved)) this.devices = saved;
+            // Before HTTPS the file was a bare list. Those keys crossed the network unencrypted, so
+            // they no longer count.
+            if (Array.isArray(saved?.devices)) this.devices = saved.devices;
         } catch (error) {
             if (error.code !== 'ENOENT') console.warn(`Ignoring unreadable ${file}: ${error.message}`);
         }
@@ -45,7 +61,7 @@ class DeviceStore {
         const token = randomBytes(32).toString('base64url');
         this.devices.push({ hash: sha256(token).toString('hex'), pairedAt: new Date().toISOString() });
         mkdirSync(dirname(this.file), { recursive: true });
-        writeFileSync(this.file, JSON.stringify(this.devices, null, 2), { mode: 0o600 });
+        writeFileSync(this.file, JSON.stringify({ devices: this.devices }, null, 2), { mode: 0o600 });
         return token;
     }
 
@@ -76,14 +92,37 @@ function toCounts(x, y) {
     return [x, y].map((n) => Math.round(Math.max(-3000, Math.min(3000, n))));
 }
 
+/** Text as injector.cs reads it: always one line, and the same in every console encoding. */
+const escapeText = (text) => text.replace(/[^ -~]|\\/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
+/** The injector command for a typing message, or null if it makes no sense. */
+function toTyping({ t, s, k, m = [], n = 1 }) {
+    if (t === 'text') {
+        if (typeof s !== 'string') return null;
+        // Only new lines and tabs have a meaning when typed; drop the other control characters.
+        const text = s.replace(/\r\n?/g, '\n').replace(/[\0-\x08\x0b-\x1f\x7f]/g, '');
+        return text ? `t ${escapeText(text)}` : null;
+    }
+    if (typeof k !== 'string' || !(KEYS.has(k) || /^[^\0-\x1f\x7f]$/.test(k))) return null;
+    if (!Array.isArray(m) || !m.every((name) => Object.hasOwn(MODIFIERS, name))) return null;
+    if (!Number.isInteger(n) || n < 1) return null;
+    const key = k === ' ' ? '\\u0020' : escapeText(k);
+    const modifiers = [...new Set(m)].map((name) => MODIFIERS[name]).join('') || '-';
+    return `k ${key} ${modifiers} ${Math.min(n, MAX_KEY_REPEAT)}`;
+}
+
 /**
  * @param {(line: string) => void} inject receives injector.cs commands
+ * @param {{key: string, cert: string, ca: string}} identity from certificate.js
+ * @param {() => void} onOpened called when a device has loaded the trackpad page over HTTPS
  * @param {() => void} onPaired called when a phone has paired, which replaces the pairing code
  */
 export function createTrackpadServer({
     inject,
+    identity,
     dataFile = DEFAULT_DATA_FILE,
     log = console.log,
+    onOpened = () => {},
     onPaired = () => {},
     idleTimeoutMs = 5000,
     authTimeoutMs = 5000,
@@ -127,27 +166,65 @@ export function createTrackpadServer({
         return { token };
     }
 
-    const server = createServer((req, res) => {
-        const page = PAGES[req.url.split('?')[0]];
+    /** Answer from the listed pages, or with what `special` returns for a path. */
+    const serve = (pages, special = () => null) => (req, res) => {
+        const path = req.url.split('?')[0];
         if (!isLocalAddress(req.socket.remoteAddress) || !isAllowedHost(req.headers.host)) {
-            res.writeHead(403).end('Forbidden');
-        } else if (!page || req.method !== 'GET') {
-            res.writeHead(404).end('Not found');
-        } else {
-            res.writeHead(200, {
-                'Content-Type': page[1],
-                'Cache-Control': 'no-store',
-                'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'",
-                'X-Content-Type-Options': 'nosniff',
-            }).end(readFileSync(join(HERE, 'public', page[0])));
+            return res.writeHead(403).end('Forbidden');
         }
+        const page = Object.hasOwn(pages, path) ? pages[path] : null;
+        const { status = 200, headers, body } = (req.method === 'GET' && (page
+            ? { headers: { 'Content-Type': page[1] }, body: readFileSync(join(HERE, 'public', page[0])) }
+            : special(path, req))) || { status: 404, body: 'Not found' };
+        res.writeHead(status, {
+            'Cache-Control': 'no-store',
+            'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'",
+            'X-Content-Type-Options': 'nosniff',
+            ...headers,
+        }).end(body);
+    };
+
+    const servePages = serve(PAGES);
+    const server = createHttpsServer({ key: identity.key, cert: identity.cert }, (req, res) => {
+        servePages(req, res);
+        if (req.url === '/' && res.statusCode === 200) onOpened();
+    });
+    const setupServer = createHttpServer(serve(SETUP_PAGES, (path, req) => {
+        if (path === '/open') return { status: 302, headers: { Location: `https://${req.headers.host}/` } };
+        if (path !== '/phone-trackpad.crt') return null;
+        return {
+            headers: {
+                // Not the certificate type: Android would open it and only say to use Settings instead.
+                'Content-Type': 'application/octet-stream',
+                'Content-Disposition': 'attachment; filename="phone-trackpad.crt"',
+            },
+            body: identity.ca,
+        };
+    }));
+
+    // One port for both, so an address typed without https:// still leads somewhere useful.
+    const sockets = new Set();
+    const front = createNetServer((socket) => {
+        sockets.add(socket);
+        socket.on('close', () => sockets.delete(socket));
+        socket.on('error', () => socket.destroy());
+        const silent = setTimeout(() => socket.destroy(), authTimeoutMs);
+        socket.on('close', () => clearTimeout(silent));
+        socket.once('data', (chunk) => {
+            clearTimeout(silent);
+            socket.pause();
+            socket.unshift(chunk);
+            const secure = chunk[0] === TLS_HANDSHAKE;
+            (secure ? server : setupServer).emit('connection', socket);
+            if (!secure) socket.resume();
+        });
     });
 
     server.on('upgrade', (req, socket, head) => {
         const host = req.headers.host;
         // The Origin check stops other web pages, on any device, from using this socket.
         if (!isLocalAddress(req.socket.remoteAddress) || !isAllowedHost(host)
-            || req.headers.origin !== `http://${host}` || !isWebSocketUpgrade(req)
+            || req.headers.origin !== `https://${host}` || !isWebSocketUpgrade(req)
             || connections.size >= MAX_CONNECTIONS) {
             socket.on('error', () => socket.destroy());
             socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
@@ -192,6 +269,9 @@ export function createTrackpadServer({
                     press(button, connection);
                 } else if (message.t === 'up' && button) {
                     release(button, connection);
+                } else if (message.t === 'text' || message.t === 'key') {
+                    const command = toTyping(message);
+                    if (command) inject(command);
                 } else if (message.t === 'ping') {
                     connection.send({ t: 'pong' });
                 }
@@ -217,22 +297,23 @@ export function createTrackpadServer({
     }, Math.min(1000, idleTimeoutMs / 2));
 
     return {
-        server,
         get pairingCode() { return pairingCode; },
         listen: (port, host = '0.0.0.0') => new Promise((resolve, reject) => {
-            server.once('error', reject);
-            server.listen(port, host, () => resolve(server.address().port));
+            front.once('error', reject);
+            front.listen(port, host, () => resolve(front.address().port));
         }),
         close: () => new Promise((resolve) => {
             clearInterval(idleTimer);
-            for (const connection of connections) connection.socket.destroy();
-            server.close(resolve);
-            server.closeAllConnections();
+            for (const [button, holding] of Object.entries(holders)) {
+                for (const connection of [...holding]) release(button, connection);
+            }
+            front.close(resolve);
+            for (const socket of sockets) socket.destroy();
         }),
     };
 }
 
-/** Start the Windows mouse helper; resolves to a function that takes command lines. */
+/** Start the Windows input helper; resolves to a function that takes command lines. */
 export function startInjector({ onExit }) {
     const source = join(HERE, 'injector.cs').replaceAll("'", "''");
     const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
@@ -243,7 +324,7 @@ export function startInjector({ onExit }) {
     child.on('exit', onExit);
     return new Promise((resolve, reject) => {
         child.on('error', reject);
-        child.on('exit', () => reject(new Error('The mouse helper stopped before it was ready.')));
+        child.on('exit', () => reject(new Error('The input helper stopped before it was ready.')));
         child.stdout.once('data', () => resolve({
             inject: (line) => child.stdin.write(`${line}\n`),
             stop: () => child.stdin.end(),
@@ -266,6 +347,7 @@ async function main() {
             port: { type: 'string', default: String(DEFAULT_PORT) },
             'dry-run': { type: 'boolean', default: false },
             forget: { type: 'boolean', default: false },
+            'new-certificate': { type: 'boolean', default: false },
         },
     });
     const port = Number(values.port);
@@ -277,32 +359,61 @@ async function main() {
         return;
     }
 
+    const current = lanAddresses();
+    if (!current.length) throw new Error('No local network found. Connect this PC to your network and start again.');
+    const name = hostname();
+    const identity = loadIdentity(CERTIFICATE_FILE, {
+        renew: values['new-certificate'],
+        addresses: current,
+        names: /^[a-z0-9-]+$/i.test(name) ? [name, `${name}.local`] : [],
+        label: name,
+    });
+    const addresses = current.filter((address) => identity.addresses.includes(address));
+    if (!addresses.length) {
+        // Not replaced automatically: the PC may only be visiting another network.
+        throw new Error(`This PC's address is now ${current.join(' or ')}, but its certificate is for `
+            + `${identity.addresses.join(' or ')}.\nTo make a new one, run: node server.js --new-certificate\n`
+            + 'Phones then need to install it again.');
+    }
+
     let stopping = false;
     let inject = (line) => console.log(`[dry run] ${line}`);
     if (!values['dry-run']) {
-        if (process.platform !== 'win32') throw new Error('Mouse control needs Windows. Use --dry-run to try the page.');
+        if (process.platform !== 'win32') throw new Error('Controlling the PC needs Windows. Use --dry-run to try the page.');
         const helper = await startInjector({
             onExit: () => {
                 if (stopping) return;
-                console.error('The mouse helper stopped. Start the trackpad again.');
+                console.error('The input helper stopped. Start the trackpad again.');
                 process.exit(1);
             },
         });
         inject = helper.inject;
     }
 
-    const showPanel = () => console.log(`\n${pairingPanel({
-        addresses: lanAddresses(),
-        port,
-        code: trackpad.pairingCode,
-        columns: process.stdout.isTTY ? process.stdout.columns : undefined,
-    })}\n`);
+    const columns = () => (process.stdout.isTTY ? process.stdout.columns : undefined);
+    let settingUp = false;
+    const showPairing = () => {
+        settingUp = false;
+        console.log(`\n${pairingPanel({ addresses, port, code: trackpad.pairingCode, columns: columns() })}\n`);
+    };
+    const showSetup = () => {
+        settingUp = true;
+        console.log(`\n${setupPanel({
+            address: addresses[0], port, fingerprint: fingerprint(identity.ca), columns: columns(),
+        })}\n`);
+    };
     const interactive = process.stdin.isTTY && process.stdout.isTTY;
     const trackpad = createTrackpadServer({
         inject,
-        onPaired: () => (interactive ? console.log('Press Enter to show a code for another phone.') : showPanel()),
+        identity,
+        // The phone being set up got through to the encrypted page: now it needs the code.
+        onOpened: () => {
+            markInstalled(CERTIFICATE_FILE, identity);
+            if (settingUp) showPairing();
+        },
+        onPaired: () => (interactive ? console.log('Press Enter to show a code for another phone.') : showPairing()),
     });
-    // Closing the connections releases any held button before the mouse helper goes.
+    // Closing the connections releases any held button before the input helper goes.
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
         process.on(signal, async () => {
             stopping = true;
@@ -317,9 +428,12 @@ async function main() {
         throw new Error(`Port ${port} is in use. Is the trackpad already running? Otherwise try --port ${port + 1}`);
     }
 
-    showPanel();
+    if (identity.installed) showPairing();
+    else showSetup();
     // A code works once, so the panel goes stale after pairing; Enter draws a current one.
-    if (interactive) process.stdin.on('data', showPanel);
+    if (interactive) {
+        process.stdin.on('data', (typed) => (/^s/i.test(typed.toString().trim()) ? showSetup() : showPairing()));
+    }
 }
 
 const isMain = process.argv[1]

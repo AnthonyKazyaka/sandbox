@@ -84,7 +84,7 @@ A 3D voxel sandbox with falling-sand physics (stone, sand, water, lava, oil, fir
 [Live version](https://anthonykazyaka.github.io/sandbox/pixel-sandbox/index.html)
 
 ### Phone Trackpad
-Use a phone as a trackpad for a Windows PC: drag to move, tap to click, two fingers to scroll. A small Node server on the PC serves the page; the phone only needs a browser.
+Use a phone as a trackpad and keyboard for a Windows PC: drag to move, tap to click, two fingers to scroll, and type with the phone's own keyboard. A small Node server on the PC serves the page; the phone only needs a browser.
 
 **Location:** `/phone-trackpad/` (runs on your own PC, so there is no live version). See its [README](./phone-trackpad/README.md).
 

@@ -90,11 +90,23 @@ export function createTrackpadServer({
 }) {
     const store = new DeviceStore(dataFile);
     const connections = new Set();
+    // Who is holding each button. Shared, so one phone (or a stale connection from the same phone
+    // timing out) never lets go of a button that another connection still holds.
+    const holders = { l: new Set(), r: new Set() };
     let wrongCodes = 0;
     let pairingCode = newCode();
 
     function newCode() {
         return String(randomInt(0, 1_000_000)).padStart(6, '0');
+    }
+
+    function press(button, connection) {
+        if (holders[button].size === 0) inject(`d ${button}`);
+        holders[button].add(connection);
+    }
+
+    function release(button, connection) {
+        if (holders[button].delete(connection) && holders[button].size === 0) inject(`u ${button}`);
     }
 
     function pair(code) {
@@ -142,7 +154,6 @@ export function createTrackpadServer({
             return;
         }
 
-        const held = new Set();
         let trusted = false;
 
         const accept = (reply) => {
@@ -177,11 +188,10 @@ export function createTrackpadServer({
                 if (message.t === 'move' || message.t === 'scroll') {
                     const counts = toCounts(message.x, message.y);
                     if (counts) inject(`${message.t === 'move' ? 'm' : 's'} ${counts.join(' ')}`);
-                } else if (message.t === 'down' && button && !held.has(button)) {
-                    held.add(button);
-                    inject(`d ${button}`);
-                } else if (message.t === 'up' && button && held.delete(button)) {
-                    inject(`u ${button}`);
+                } else if (message.t === 'down' && button) {
+                    press(button, connection);
+                } else if (message.t === 'up' && button) {
+                    release(button, connection);
                 } else if (message.t === 'ping') {
                     connection.send({ t: 'pong' });
                 }
@@ -190,8 +200,7 @@ export function createTrackpadServer({
                 clearTimeout(authTimer);
                 connections.delete(connection);
                 // Wi-Fi dropped mid-drag: let go, or the PC is left with a stuck button.
-                for (const button of held) inject(`u ${button}`);
-                held.clear();
+                for (const button of Object.keys(holders)) release(button, connection);
                 if (trusted) log('Phone disconnected.');
             },
         });

@@ -177,6 +177,22 @@ test('a dropped connection releases the held button', async () => {
   assert.deepEqual(injected, ['d l', 'u l']);
 });
 
+test('a button held by two connections is released only when the last one lets go', async () => {
+  const [stale, current] = [await pairedClient(), await pairedClient()];
+  for (const client of [stale, current]) {
+    client.send({ t: 'down', b: 'l' });
+    client.send({ t: 'ping' });
+    await client.reply();
+  }
+  stale.socket.destroy();
+  await until(() => stale.closed, 'the stale connection to close');
+  current.send({ t: 'move', x: 1, y: 1 });
+  await until(() => injected.length === 2, 'the drag to continue');
+  current.send({ t: 'up', b: 'l' });
+  await until(() => injected.length === 3, 'the release');
+  assert.deepEqual(injected, ['d l', 'm 1 1', 'u l']);
+});
+
 test('a phone that goes silent is disconnected and its button released', async () => {
   await trackpad.close();
   await start({ idleTimeoutMs: 200 });

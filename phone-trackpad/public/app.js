@@ -196,6 +196,7 @@ $('settings-toggle').addEventListener('click', () => {
     $('settings-toggle').setAttribute('aria-expanded', String(!panel.hidden));
 });
 
+$('fullscreen').hidden = !document.fullscreenEnabled; // Not available on iPhones, for example.
 $('fullscreen').addEventListener('click', () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});

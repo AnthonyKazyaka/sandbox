@@ -1,0 +1,122 @@
+:root {
+    color-scheme: dark;
+    --background: #14171c;
+    --surface: #1f242c;
+    --surface-active: #2f3743;
+    --border: #39424f;
+    --text: #e8ebef;
+    --muted: #a3adba;
+    --good: #5fce8a;
+    --bad: #f0846c;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    overscroll-behavior: none; /* no pull-to-refresh */
+}
+
+body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    height: 100dvh;
+    padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+        max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    background: var(--background);
+    color: var(--text);
+    font: 16px/1.5 system-ui, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+}
+
+button {
+    min-height: 48px;
+    padding: 0 16px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: inherit;
+    font: inherit;
+}
+
+button:active, button.held { background: var(--surface-active); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+header { display: flex; align-items: center; gap: 8px; }
+
+#status { flex: 1; margin: 0 0 0 8px; color: var(--muted); }
+#status::before {
+    content: '';
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+}
+#status[data-state='connected']::before { background: var(--good); }
+#status[data-state='offline']::before { background: var(--bad); }
+
+#settings {
+    display: grid;
+    gap: 8px;
+    padding: 16px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+}
+#settings label { display: grid; grid-template-columns: 8rem 1fr; align-items: center; min-height: 40px; }
+#settings .check { grid-template-columns: 2rem 1fr; }
+#settings input[type='checkbox'] { width: 20px; height: 20px; margin: 0; }
+
+main { flex: 1; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+
+#pad {
+    flex: 1;
+    display: grid;
+    place-items: center;
+    min-height: 0;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--surface);
+}
+#pad, #buttons button { touch-action: none; }
+#hint { margin: 0; padding: 16px; color: var(--muted); text-align: center; pointer-events: none; }
+
+#buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+#buttons button { height: 88px; }
+@media (orientation: landscape) { #buttons button { height: 56px; } }
+
+#pairing {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 24px;
+    background: var(--background);
+    text-align: center;
+}
+#pairing label { font-size: 24px; font-weight: 600; }
+#pairing p { max-width: 28rem; margin: 0; color: var(--muted); }
+#pairing input {
+    width: 12rem;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: inherit;
+    font: 28px/1.2 ui-monospace, monospace;
+    letter-spacing: 0.2em;
+    text-align: center;
+}
+#pairing button { width: 12rem; }

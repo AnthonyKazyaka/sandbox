@@ -3,6 +3,7 @@
 import { test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { launchBrowser, newContext, trackErrors } from '../helpers/browser.js';
@@ -113,6 +114,20 @@ test('reconnects by itself after the PC server restarts, without pairing again',
   assert.equal(await page.locator('#pairing').isVisible(), false);
 });
 
+test('reconnects soon after the PC wakes up, even if it left the phone hanging', async () => {
+  const samePort = port;
+  await trackpad.close();
+  // Asleep: connections open, but nobody answers.
+  const hanging = [];
+  const asleep = net.createServer(socket => hanging.push(socket.on('error', () => {})));
+  await new Promise(resolve => asleep.listen(samePort, '127.0.0.1', resolve));
+  await until(() => hanging.length, 'the phone to try again');
+  asleep.close();
+  await startServer(samePort);
+  await page.waitForSelector('#status[data-state=connected]', { timeout: 10_000 });
+  hanging.forEach(socket => socket.destroy());
+});
+
 test('the QR link pairs in one step, and an old one still opens the page on a paired phone', async () => {
   const link = () => `https://127.0.0.1:${port}/#${trackpad.pairingCode}`;
   const devices = () => JSON.parse(fs.readFileSync(path.join(dir, 'devices.json'), 'utf8')).devices.length;
@@ -178,6 +193,15 @@ test('typing on the phone types on the PC, including corrections and Backspace i
   assert.equal(await page.evaluate(() => document.activeElement.id), 'typed', 'the phone keyboard stays open');
   await page.keyboard.press('Backspace');
   await expect(['t a', 't b', 'k backspace - 1'], 'the text and Backspace');
+
+  // Deleting in the middle goes there once, and does not type the rest again.
+  await page.keyboard.insertText('one two three');
+  await page.evaluate(() => { const box = document.activeElement; box.selectionStart = box.selectionEnd = box.value.length - 6; });
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.press('End');
+  await page.keyboard.type('!');
+  await expect(['t one two three', 'k left - 6', 'k backspace - 1', 'k backspace - 1', 'k right - 6', 't !'], 'the edit in the middle');
 
   await page.keyboard.insertText('x'.repeat(400));
   await expect([150, 150, 100].map(n => `t ${'x'.repeat(n)}`), 'a long paste');
@@ -278,6 +302,11 @@ test('Paste types one line, and sends longer text and pictures to the PC clipboa
   await page.tap('#paste');
   await until(() => injected.length, 'the typed line');
   assert.deepEqual([injected, pasted], [['t one line'], []]);
+
+  await copy('two\tcells');
+  await page.tap('#paste');
+  await until(() => pasted.length === 1, 'the text with a tab');
+  assert.equal(pasted.pop()[1].toString(), 'two\tcells');
 
   await copy('two\nlines');
   await page.tap('#paste');

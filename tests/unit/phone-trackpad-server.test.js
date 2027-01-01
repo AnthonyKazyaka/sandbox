@@ -103,6 +103,37 @@ test('pairing gives a token that still works after a restart, and stores only it
   assert.deepEqual(await again.reply(), { t: 'ready', version });
 });
 
+test('malformed messages are refused instead of stopping the server', async () => {
+  // Converting this to a string throws. JSON from any device on the network can contain it.
+  const hostile = { toString: 1, valueOf: 1 };
+  const stranger = await connect();
+  stranger.send({ t: 'auth', token: hostile });
+  assert.deepEqual(await stranger.reply(), { t: 'denied', reason: 'unknown-device' });
+  const guesser = await connect();
+  guesser.send({ t: 'pair', code: hostile });
+  assert.deepEqual(await guesser.reply(), { t: 'denied', reason: 'wrong-code' });
+
+  const client = await pairedClient();
+  for (const bad of [{ t: hostile }, { t: 'key', k: hostile }, { t: 'key', k: 'a', m: [hostile] }, { t: 'text', s: hostile },
+    { t: 'move', x: hostile, y: 1 }, { t: 'down', b: hostile }, []]) client.send(bad);
+  client.send({ t: 'ping' });
+  assert.deepEqual(await client.reply(), { t: 'pong' });
+  assert.deepEqual(injected, []);
+});
+
+test('forgetting phones works while the server runs, and the next pairing does not bring them back', async () => {
+  const { token } = await pairedClient();
+  fs.rmSync(path.join(dir, 'devices.json')); // What --forget does.
+  const refused = async () => {
+    const client = await connect();
+    client.send({ t: 'auth', token });
+    assert.deepEqual(await client.reply(), { t: 'denied', reason: 'unknown-device' });
+  };
+  await refused();
+  await pairedClient();
+  await refused();
+});
+
 test('nothing reaches the mouse or keyboard before pairing', async () => {
   for (const message of [{ t: 'move', x: 5, y: 5 }, { t: 'down', b: 'l' }, { t: 'text', s: 'a' }, { t: 'key', k: 'enter' }, { t: 'auth' }, { t: 'auth', token: 'guess' }]) {
     const client = await connect();

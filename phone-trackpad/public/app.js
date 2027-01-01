@@ -113,10 +113,14 @@ $('pairing').addEventListener('submit', (event) => {
 });
 
 setInterval(() => {
-    if (!connected) return;
-    // A phone that changes network can keep a dead socket "open" for minutes.
-    if (Date.now() - lastHeard > DEAD_LINK_MS) connect();
-    else send({ t: 'ping' });
+    if (!socket || socket.readyState > WebSocket.OPEN) return;
+    if (Date.now() - lastHeard <= DEAD_LINK_MS) return send({ t: 'ping' });
+    // When the phone changes network or the PC sleeps, a dead socket can stay "open" or "connecting"
+    // for minutes, and its close event is just as late.
+    const { onclose } = socket;
+    socket.onclose = null;
+    socket.close();
+    onclose?.();
 }, PING_MS);
 
 // --- Touch --------------------------------------------------------------------------------------
@@ -224,7 +228,7 @@ function sendText(text) {
 }
 
 field.addEventListener('input', () => {
-    const { backspaces, text } = typed.update(field.value);
+    const { move, backspaces, text } = typed.update(field.value, field.selectionEnd);
     const modifiers = armedModifiers();
     setModifiers([]);
     if (modifiers.length && !backspaces && text.length === 1) {
@@ -232,6 +236,7 @@ field.addEventListener('input', () => {
         sendKey(text === '\n' ? 'enter' : text.toLowerCase(), modifiers);
         return resetTyping();
     }
+    if (move) sendKey(move < 0 ? 'left' : 'right', [], Math.abs(move));
     if (backspaces) sendKey('backspace', text ? [] : modifiers, backspaces);
     if (text) sendText(text);
     if (!connected || text.endsWith('\n') || typed.needsReset) resetTyping();
@@ -300,6 +305,9 @@ $('password-toggle').addEventListener('click', () => {
 const MAX_PASTE_BYTES = 32 * 1024 * 1024; // Also in server.js
 const MAX_PIXELS = 8_000_000; // Of a converted picture. At 4 bytes each, it always fits the limit above.
 
+// Typing these would press Enter or Tab, which can send a message or jump to another field.
+const NOT_TYPED = /[\r\n\t]/;
+
 let noteTimer = null;
 function showNote(text, ms = 4000) {
     clearTimeout(noteTimer);
@@ -324,12 +332,12 @@ async function toPng(picture) {
 
 /**
  * One line is typed, which leaves the PC's clipboard alone. Anything else goes through the PC's
- * clipboard: typed line breaks would press Enter, and pictures cannot be typed.
+ * clipboard.
  */
 async function pasteOnPc(text, picture) {
     gestures.finishTap();
     resetTyping();
-    if (text && !/[\r\n]/.test(text)) return connected ? sendText(text) : showNote('Not connected to the PC.');
+    if (text && !NOT_TYPED.test(text)) return connected ? sendText(text) : showNote('Not connected to the PC.');
 
     // Not waiting for `connected` here: after choosing a photo, the page may still be reconnecting.
     showNote('Pasting…', 60_000);
@@ -378,7 +386,7 @@ $('paste').addEventListener('click', async () => {
 field.addEventListener('paste', (event) => {
     const text = event.clipboardData.getData('text/plain');
     const picture = [...event.clipboardData.files].find((file) => file.type.startsWith('image/'));
-    if (text ? !/[\r\n]/.test(text) : !picture) return;
+    if (text ? !NOT_TYPED.test(text) : !picture) return;
     event.preventDefault();
     pasteOnPc(text, picture);
 });

@@ -45,17 +45,21 @@
                 <button type="button" data-modifier="alt" aria-pressed="false">Alt</button>
                 <button type="button" data-modifier="win" aria-pressed="false">Win</button>
                 <button type="button" data-key="delete">Del</button>
-                <button type="button" data-key="enter">Enter</button>
+                <button id="paste" type="button">Paste</button>
                 <button id="keyboard-hide" type="button">Hide</button>
             </div>
             <div id="entry">
                 <textarea id="typed" rows="1" aria-label="Type on the PC" autocapitalize="none" autocomplete="off"></textarea>
                 <input id="password" type="password" aria-label="Password to type on the PC" placeholder="Sent when you tap Send" autocomplete="off" hidden>
                 <button id="password-send" type="button" hidden>Send</button>
+                <button id="photo" type="button">Photo</button>
+                <input id="photo-file" type="file" accept="image/*" hidden>
                 <button id="password-toggle" type="button" aria-pressed="false">Password</button>
             </div>
         </div>
     </main>
+
+    <p id="note" role="status"></p>
 
     <form id="pairing" hidden>
         <label for="code">Pairing code</label>

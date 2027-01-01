@@ -28,6 +28,7 @@ let connected = false;
 let retryMs = 500;
 let retryTimer = null;
 let lastHeard = 0;
+let version; // Of the page files, as of the first connection.
 
 function setStatus(state, text) {
     $('status').dataset.state = state;
@@ -59,6 +60,9 @@ function connect(code) {
         const message = JSON.parse(event.data);
         if (message.t === 'ready') {
             if (message.token) localStorage.setItem(TOKEN_KEY, message.token);
+            version ??= message.version;
+            // The trackpad was updated while this page stayed open.
+            if (message.version !== version) return location.reload();
             connected = true;
             retryMs = 500;
             outbox.clear();
@@ -274,6 +278,7 @@ function showPassword(show) {
     password.hidden = !show;
     $('password-send').hidden = !show;
     field.hidden = show;
+    $('photo').hidden = show;
     $('password-toggle').ariaPressed = String(show);
 }
 function sendPassword() {
@@ -288,6 +293,102 @@ password.addEventListener('keydown', (event) => { if (event.key === 'Enter') sen
 $('password-toggle').addEventListener('click', () => {
     showPassword(password.hidden);
     (password.hidden ? field : password).focus();
+});
+
+// --- Paste --------------------------------------------------------------------------------------
+
+const MAX_PASTE_BYTES = 32 * 1024 * 1024; // Also in server.js
+const MAX_PIXELS = 8_000_000; // Of a converted picture. At 4 bytes each, it always fits the limit above.
+
+let noteTimer = null;
+function showNote(text, ms = 4000) {
+    clearTimeout(noteTimer);
+    $('note').textContent = text;
+    noteTimer = setTimeout(() => { $('note').textContent = ''; }, ms);
+}
+
+/** The PC takes PNG only. Converting also turns a photo the right way up. */
+async function toPng(picture) {
+    if (picture.type === 'image/png') return picture;
+    const bitmap = await createImageBitmap(picture);
+    const scale = Math.min(1, Math.sqrt(MAX_PIXELS / (bitmap.width * bitmap.height)));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.floor(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const png = await new Promise((resolve) => { canvas.toBlob(resolve, 'image/png'); });
+    if (!png) throw new Error('The picture could not be converted');
+    return png;
+}
+
+/**
+ * One line is typed, which leaves the PC's clipboard alone. Anything else goes through the PC's
+ * clipboard: typed line breaks would press Enter, and pictures cannot be typed.
+ */
+async function pasteOnPc(text, picture) {
+    gestures.finishTap();
+    resetTyping();
+    if (text && !/[\r\n]/.test(text)) return connected ? sendText(text) : showNote('Not connected to the PC.');
+
+    // Not waiting for `connected` here: after choosing a photo, the page may still be reconnecting.
+    showNote('Pasting…', 60_000);
+    let content;
+    try {
+        content = text ? new Blob([text], { type: 'text/plain' }) : await toPng(picture);
+    } catch {
+        return showNote('This phone can’t open that picture.');
+    }
+    if (content.size > MAX_PASTE_BYTES) return showNote('That’s too big to paste (over 32 MB).');
+    try {
+        const { ok, status } = await fetch('/paste', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY)}`, 'Content-Type': content.type },
+            body: content,
+        });
+        showNote(ok ? 'Pasted.' : `The PC couldn’t paste that (error ${status}). Try again.`, ok ? 1500 : 8000);
+    } catch {
+        showNote('Can’t reach the PC.');
+    }
+}
+
+$('paste').addEventListener('click', async () => {
+    setModifiers([]);
+    let text = '';
+    let picture = null;
+    const found = [];
+    try {
+        for (const item of await navigator.clipboard.read()) {
+            found.push(...item.types);
+            if (item.types.includes('text/plain')) text ||= await (await item.getType('text/plain')).text();
+            else if (item.types.includes('image/png')) picture ??= await item.getType('image/png');
+        }
+    } catch (error) {
+        return showNote(error.name === 'NotAllowedError'
+            ? 'Allow clipboard access for this page in Chrome’s site settings, or long-press the text box to paste text. For a picture, tap Photo.'
+            : `Chrome couldn’t read the clipboard (${error.name}). Long-press the text box to paste text. For a picture, tap Photo.`, 8000);
+    }
+    if (!text && !picture) {
+        return showNote(`Chrome found no text or picture on the clipboard (${found.join(', ') || 'empty'}). For a picture, tap Photo.`, 8000);
+    }
+    pasteOnPc(text, picture);
+});
+
+// Pasting into the text box itself: the same, unless it is one line, which the box types as usual.
+field.addEventListener('paste', (event) => {
+    const text = event.clipboardData.getData('text/plain');
+    const picture = [...event.clipboardData.files].find((file) => file.type.startsWith('image/'));
+    if (text ? !/[\r\n]/.test(text) : !picture) return;
+    event.preventDefault();
+    pasteOnPc(text, picture);
+});
+
+// Chrome does not let the phone's own keyboard insert pictures into a page, so offer the gallery too.
+$('photo').addEventListener('click', () => $('photo-file').click());
+$('photo-file').addEventListener('change', () => {
+    const [picture] = $('photo-file').files;
+    $('photo-file').value = ''; // So the same photo can be chosen again.
+    if (picture) pasteOnPc('', picture);
 });
 
 // Touching the pad or a button must not take the focus, which would close the phone's keyboard.

@@ -34,7 +34,7 @@ Pointer speed, scroll speed and scroll direction are under **Settings** on the p
 ## Typing
 
 Tap **Keyboard** between the mouse buttons. What you type on the phone appears on the PC as you go, including
-swiped words, corrections, emoji and text pasted on the phone. You can still use the pad while the keyboard is open.
+swiped words, corrections and emoji. You can still use the pad while the keyboard is open.
 
 - **Ctrl**, **Alt**, **Shift** and **Win** apply to the next key: tap **Ctrl**, then type `c`, to copy.
 - Tap **Win** twice to open the Start menu.
@@ -43,8 +43,18 @@ swiped words, corrections, emoji and text pasted on the phone. You can still use
 The phone's text box empties itself after Enter, a click or one of the keys above it, because the PC's cursor has
 probably moved and later corrections would change the wrong text. Ctrl+Alt+Del is reserved by Windows and can't be sent.
 
+**Paste** puts what you copied on the phone into the PC program in front. Chrome asks once whether the page may read the
+clipboard. One line of text is typed, so the PC's own clipboard is left alone. Several lines, or a picture (up to 32 MB),
+go through the PC's clipboard and Ctrl+V: they replace what was there, and Windows keeps them in its clipboard history if
+you have that on. Long-pressing the text box to paste text works the same way.
+
+**Photo** sends a picture from the phone's gallery instead. Use **Paste** or **Photo** for pictures, not the clipboard of
+the phone's keyboard: Chrome does not let keyboards insert pictures into a page. Photos are converted to PNG, and shrunk to
+8 megapixels if they are larger.
+
 **Passwords:** click the password box on the PC, tap **Password** on the phone, type, then tap **Send**. The text stays
 hidden, reaches the PC in one go, and the phone's keyboard is told not to learn it. If Chrome offers to save it, decline.
+If you copied it from a password manager, **Paste** works too.
 
 ## Options
 
@@ -88,7 +98,8 @@ If Chrome ever warns about the trackpad's page, stop: either the certificate isn
 
 `public/gestures.js` turns touches into mouse actions, and `public/typing.js` turns edits in the text box into
 keystrokes → `public/app.js` sends them over a WebSocket →
-`server.js` checks and forwards them → `injector.cs` calls Windows' `SendInput`.
+`server.js` checks and forwards them → `injector.cs` calls Windows' `SendInput`. Long text and pictures to paste are
+uploaded separately, because the WebSocket only takes short messages.
 The server starts `injector.cs` through Windows PowerShell, which compiles it on the fly. `panel.js` and `qr.js`
 draw the PC window, and `certificate.js` makes the certificate. The same port answers plain HTTP, but only with
 `public/setup.html` and the certificate.

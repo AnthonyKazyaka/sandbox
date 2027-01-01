@@ -82,16 +82,16 @@ async function connect({ origin = `https://127.0.0.1:${port}`, host = `127.0.0.1
 async function pairedClient() {
   const client = await connect();
   client.send({ t: 'pair', code: trackpad.pairingCode });
-  const { t, token } = await client.reply();
+  const { t, token, version } = await client.reply();
   assert.equal(t, 'ready');
-  return Object.assign(client, { token });
+  return Object.assign(client, { token, version });
 }
 
 const wrongCode = () => (trackpad.pairingCode === '000000' ? '111111' : '000000');
 
 test('pairing gives a token that still works after a restart, and stores only its hash', async () => {
   const code = trackpad.pairingCode;
-  const { token } = await pairedClient();
+  const { token, version } = await pairedClient();
   assert.notEqual(trackpad.pairingCode, code, 'a code works once');
   assert.ok(!fs.readFileSync(path.join(dir, 'devices.json'), 'utf8').includes(token));
 
@@ -99,7 +99,8 @@ test('pairing gives a token that still works after a restart, and stores only it
   await start();
   const again = await connect();
   again.send({ t: 'auth', token });
-  assert.deepEqual(await again.reply(), { t: 'ready' });
+  assert.match(version, /^[\da-f]{16}$/);
+  assert.deepEqual(await again.reply(), { t: 'ready', version });
 });
 
 test('nothing reaches the mouse or keyboard before pairing', async () => {
@@ -302,4 +303,37 @@ test('a phone that goes silent is disconnected and its button released', async (
   client.send({ t: 'down', b: 'r' });
   await until(() => client.closed, 'the idle timeout');
   assert.deepEqual(injected, ['d r', 'u r']);
+});
+
+test('pasting needs a paired phone, the page itself, a known type and a sensible size', async () => {
+  const pasted = [];
+  let works = true;
+  await trackpad.close();
+  await start({ paste: async (kind, content) => { pasted.push([kind, content.toString()]); return works; } });
+  const { token } = await pairedClient();
+  const post = (body, { path: target = '/paste', ...headers } = {}) => new Promise((resolve, reject) => {
+    const req = https.request(`https://127.0.0.1:${port}${target}`, {
+      method: 'POST', ca: identity.ca, agent: false,
+      headers: {
+        Origin: `https://127.0.0.1:${port}`, Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain;charset=utf-8', ...headers,
+      },
+    }, res => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end(body);
+  });
+
+  assert.equal(await post('x', { Authorization: 'Bearer guess' }), 403);
+  assert.equal(await post('x', { Authorization: '' }), 403);
+  assert.equal(await post('x', { Origin: 'https://evil.example' }), 403);
+  assert.equal(await post('x', { 'Content-Type': 'image/svg+xml' }), 415);
+  assert.equal(await post('x', { 'Content-Type': 'constructor' }), 415);
+  assert.equal(await post(''), 400);
+  assert.equal(await post(Buffer.alloc(32 * 1024 * 1024 + 1)), 413);
+  assert.equal(await post('x', { path: '/' }), 404);
+  assert.deepEqual(pasted, []);
+
+  assert.equal(await post('é\nb'), 204);
+  works = false;
+  assert.equal(await post('png', { 'Content-Type': 'image/png' }), 502);
+  assert.deepEqual(pasted, [['text', 'é\nb'], ['image', 'png']]);
 });

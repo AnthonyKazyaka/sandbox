@@ -49,7 +49,7 @@ go through the PC's clipboard and Ctrl+V: they replace what was there, and Windo
 you have that on. Long-pressing the text box to paste text works the same way.
 
 **Photo** sends a picture from the phone's gallery instead. Use **Paste** or **Photo** for pictures, not the clipboard of
-the phone's keyboard: Chrome does not let keyboards insert pictures into a page. Photos are converted to PNG, and shrunk to
+the phone's keyboard: Chrome does not let keyboards insert pictures into a page. Pictures are sent as PNG, and shrunk to
 8 megapixels if they are larger.
 
 **Passwords:** click the password box on the PC, tap **Password** on the phone, type, then tap **Send**. The text stays

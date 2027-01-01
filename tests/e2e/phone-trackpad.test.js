@@ -327,30 +327,32 @@ test('Paste explains a refused clipboard, and pasting into the text box still wo
 });
 
 test('Photo converts a picture to PNG, shrinks a huge one, and explains one it cannot open', async () => {
-  const jpeg = (width, height) => page.evaluate(async ([w, h]) => {
+  const draw = (width, height, type = 'image/jpeg') => page.evaluate(([w, h, t]) => {
     const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
     canvas.getContext('2d').fillRect(0, 0, w, h);
-    return canvas.toDataURL('image/jpeg').split(',')[1];
-  }, [width, height]);
+    return canvas.toDataURL(t).split(',')[1];
+  }, [width, height, type]);
   const choose = async (base64, name = 'photo.jpg', mimeType = 'image/jpeg') => {
     const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.tap('#photo')]);
     await chooser.setFiles({ name, mimeType, buffer: Buffer.from(base64, 'base64') });
   };
   const size = png => [png.toString('latin1', 1, 4), png.readUInt32BE(16), png.readUInt32BE(20)];
   await page.tap('#keyboard-toggle');
-  const small = await jpeg(30, 20);
+  const small = await draw(30, 20);
   await choose(small);
   await until(() => pasted.length === 1, 'the photo');
   await choose(small); // The same one again.
   await until(() => pasted.length === 2, 'the photo again');
-  await choose(await jpeg(6000, 3000));
+  await choose(await draw(6000, 3000));
   await until(() => pasted.length === 3, 'the huge photo');
+  await choose(await draw(6000, 3000, 'image/png'), 'drawing.png', 'image/png');
+  await until(() => pasted.length === 4, 'the huge PNG');
   assert.deepEqual(pasted.map(([kind, png]) => [kind, ...size(png)]),
-    [['image', 'PNG', 30, 20], ['image', 'PNG', 30, 20], ['image', 'PNG', 4000, 2000]]);
+    [['image', 'PNG', 30, 20], ['image', 'PNG', 30, 20], ['image', 'PNG', 4000, 2000], ['image', 'PNG', 4000, 2000]]);
 
   await choose('bm90IGEgcGljdHVyZQ==');
   await page.locator('#note', { hasText: 'can’t open that picture' }).waitFor();
-  assert.equal(pasted.length, 3);
+  assert.equal(pasted.length, 4);
 });
 
 test('an open page reloads itself after an update, but not after an ordinary reconnect', async () => {

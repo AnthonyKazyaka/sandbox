@@ -307,11 +307,11 @@ function showNote(text, ms = 4000) {
     noteTimer = setTimeout(() => { $('note').textContent = ''; }, ms);
 }
 
-/** The PC takes PNG only. Converting also turns a photo the right way up. */
+/** The PC takes PNG only, of a reasonable size. Converting also turns a photo the right way up. */
 async function toPng(picture) {
-    if (picture.type === 'image/png') return picture;
     const bitmap = await createImageBitmap(picture);
     const scale = Math.min(1, Math.sqrt(MAX_PIXELS / (bitmap.width * bitmap.height)));
+    if (picture.type === 'image/png' && scale === 1) return picture;
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.floor(bitmap.width * scale));
     canvas.height = Math.max(1, Math.floor(bitmap.height * scale));

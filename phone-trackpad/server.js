@@ -50,35 +50,42 @@ const MAX_KEY_REPEAT = 5000;
 const PASTE_KINDS = new Map([['text/plain', 'text'], ['image/png', 'image']]);
 const MAX_PASTE_BYTES = 32 * 1024 * 1024; // Also in public/app.js
 
-const sha256 = (text) => createHash('sha256').update(String(text)).digest();
+const sha256 = (text) => createHash('sha256').update(text).digest();
 const sameSecret = (a, b) => timingSafeEqual(sha256(a), sha256(b));
 
-/** Paired phones. Only hashes are stored, so the file cannot be used to connect. */
+/**
+ * Paired phones. Only hashes are stored, so the file cannot be used to connect. It is read every
+ * time, because `--forget` may have removed it since.
+ */
 class DeviceStore {
     constructor(file) {
         this.file = file;
-        this.devices = [];
+    }
+
+    read() {
         try {
-            const saved = JSON.parse(readFileSync(file, 'utf8'));
+            const saved = JSON.parse(readFileSync(this.file, 'utf8'));
             // Before HTTPS the file was a bare list. Those keys crossed the network unencrypted, so
             // they no longer count.
-            if (Array.isArray(saved?.devices)) this.devices = saved.devices;
+            if (Array.isArray(saved?.devices)) return saved.devices;
         } catch (error) {
-            if (error.code !== 'ENOENT') console.warn(`Ignoring unreadable ${file}: ${error.message}`);
+            if (error.code !== 'ENOENT') console.warn(`Ignoring unreadable ${this.file}: ${error.message}`);
         }
+        return [];
     }
 
     add() {
         const token = randomBytes(32).toString('base64url');
-        this.devices.push({ hash: sha256(token).toString('hex'), pairedAt: new Date().toISOString() });
+        const devices = [...this.read(), { hash: sha256(token).toString('hex'), pairedAt: new Date().toISOString() }];
         mkdirSync(dirname(this.file), { recursive: true });
-        writeFileSync(this.file, JSON.stringify({ devices: this.devices }, null, 2), { mode: 0o600 });
+        writeFileSync(this.file, JSON.stringify({ devices }, null, 2), { mode: 0o600 });
         return token;
     }
 
     has(token) {
+        if (typeof token !== 'string') return false;
         const hash = sha256(token).toString('hex');
-        return this.devices.some((device) => device.hash === hash);
+        return this.read().some((device) => device.hash === hash);
     }
 }
 
@@ -115,7 +122,7 @@ function toTyping({ t, s, k, m = [], n = 1 }) {
         return text ? `t ${escapeText(text)}` : null;
     }
     if (typeof k !== 'string' || !(KEYS.has(k) || /^[^\0-\x1f\x7f]$/.test(k))) return null;
-    if (!Array.isArray(m) || !m.every((name) => Object.hasOwn(MODIFIERS, name))) return null;
+    if (!Array.isArray(m) || !m.every((name) => typeof name === 'string' && Object.hasOwn(MODIFIERS, name))) return null;
     if (!Number.isInteger(n) || n < 1) return null;
     const key = k === ' ' ? '\\u0020' : escapeText(k);
     const modifiers = [...new Set(m)].map((name) => MODIFIERS[name]).join('') || '-';
@@ -163,7 +170,7 @@ export function createTrackpadServer({
 
     function pair(code) {
         if (wrongCodes >= MAX_WRONG_CODES) return { reason: 'locked' };
-        if (!sameSecret(code, pairingCode)) {
+        if (typeof code !== 'string' || !sameSecret(code, pairingCode)) {
             wrongCodes++;
             if (wrongCodes >= MAX_WRONG_CODES) {
                 log('Too many wrong codes: pairing is off until you restart. Paired phones still work.');

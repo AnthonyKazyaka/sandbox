@@ -9,12 +9,20 @@
 //   k <key> <modifiers> <count>
 //                 press a key: a name from Keys below or a single character, with modifiers from
 //                 "casw" (Ctrl, Alt, Shift, Win) or "-" for none
+//   p <text|image> <base64>
+//                 put UTF-8 text or a picture on the clipboard and press Ctrl+V; answers "ok" or
+//                 "failed" on stdout
 //
 // Text and characters are ASCII, with everything else (and "\") written as \uXXXX.
 using System;
 using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
 
 public static class TrackpadInjector
 {
@@ -153,9 +161,14 @@ public static class TrackpadInjector
             // Shortcuts need the key that has this character in the layout of the program in front.
             IntPtr layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero));
             short scan = VkKeyScanEx(key[0], layout);
-            if (scan == -1) return;
-            vk = (ushort)(scan & 0xFF);
-            shift |= (scan & 0x100) != 0;
+            if (scan != -1)
+            {
+                vk = (ushort)(scan & 0xFF);
+                shift |= (scan & 0x100) != 0;
+            }
+            // Layouts without Latin letters still use the usual keys for shortcuts such as Ctrl+C.
+            else if (key[0] >= 'a' && key[0] <= 'z') vk = char.ToUpperInvariant(key[0]);
+            else return;
         }
 
         List<ushort> held = new List<ushort>();
@@ -176,6 +189,48 @@ public static class TrackpadInjector
         SendAll(inputs);
     }
 
+    private static void SetClipboard(string kind, byte[] content)
+    {
+        DataObject data = new DataObject();
+        if (kind == "text")
+        {
+            string text = Encoding.UTF8.GetString(content);
+            data.SetText(Regex.Replace(text, "\r\n?|\n", "\r\n"), TextDataFormat.UnicodeText);
+            Clipboard.SetDataObject(data, true, 10, 50);
+            return;
+        }
+        using (MemoryStream stream = new MemoryStream(content))
+        using (Bitmap picture = new Bitmap(stream))
+        {
+            // The original as well, for programs that support transparency.
+            data.SetData("PNG", false, new MemoryStream(content));
+            data.SetImage(picture);
+            // Another program may be using the clipboard for a moment: try for half a second.
+            Clipboard.SetDataObject(data, true, 10, 50);
+        }
+    }
+
+    private static bool Paste(string kind, string base64)
+    {
+        bool done = false;
+        // The clipboard needs a thread like this. A short-lived one leaves no hidden window behind.
+        Thread thread = new Thread(delegate()
+        {
+            try
+            {
+                SetClipboard(kind, Convert.FromBase64String(base64));
+                done = true;
+            }
+            catch (Exception) { } // A damaged picture or a busy clipboard: reported as "failed".
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        // Never paste what was on the clipboard before.
+        if (done) Press("v", "c", 1);
+        return done;
+    }
+
     private static void Handle(string line)
     {
         if (line.StartsWith("t ", StringComparison.Ordinal))
@@ -184,6 +239,12 @@ public static class TrackpadInjector
             return;
         }
         string[] p = line.Split(' ');
+        if (p.Length == 3 && p[0] == "p")
+        {
+            Console.Out.WriteLine(Paste(p[1], p[2]) ? "ok" : "failed");
+            Console.Out.Flush();
+            return;
+        }
         int x, y;
         if (p.Length == 2 && p[0] == "d") Button(p[1], true);
         else if (p.Length == 2 && p[0] == "u") Button(p[1], false);

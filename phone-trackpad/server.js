@@ -9,6 +9,7 @@ import { createServer as createNetServer } from 'node:net';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { fingerprint, loadIdentity, markInstalled } from './certificate.js';
 import { pairingPanel, setupPanel } from './panel.js';
@@ -32,12 +33,22 @@ const PAGES = {
     '/typing.js': ['typing.js', 'text/javascript; charset=utf-8'],
 };
 
+/** Changes whenever a page file does, so a page left open on a phone can tell that it is outdated. */
+function pageVersion() {
+    const hash = createHash('sha256');
+    for (const [file] of Object.values(PAGES)) hash.update(readFileSync(join(HERE, 'public', file)));
+    return hash.digest('hex').slice(0, 16);
+}
+
 // Over plain HTTP there is only what a phone needs before it trusts the certificate.
 const SETUP_PAGES = { '/': ['setup.html', 'text/html; charset=utf-8'], '/style.css': PAGES['/style.css'] };
 
 const KEYS = new Set(['enter', 'tab', 'backspace', 'delete', 'esc', 'left', 'up', 'right', 'down', 'home', 'end', 'win']);
 const MODIFIERS = { ctrl: 'c', alt: 'a', shift: 's', win: 'w' };
 const MAX_KEY_REPEAT = 5000;
+
+const PASTE_KINDS = new Map([['text/plain', 'text'], ['image/png', 'image']]);
+const MAX_PASTE_BYTES = 32 * 1024 * 1024; // Also in public/app.js
 
 const sha256 = (text) => createHash('sha256').update(String(text)).digest();
 const sameSecret = (a, b) => timingSafeEqual(sha256(a), sha256(b));
@@ -113,12 +124,14 @@ function toTyping({ t, s, k, m = [], n = 1 }) {
 
 /**
  * @param {(line: string) => void} inject receives injector.cs commands
+ * @param {(kind: 'text' | 'image', content: Buffer) => Promise<boolean>} paste resolves to whether it worked
  * @param {{key: string, cert: string, ca: string}} identity from certificate.js
  * @param {() => void} onOpened called when a device has loaded the trackpad page over HTTPS
  * @param {() => void} onPaired called when a phone has paired, which replaces the pairing code
  */
 export function createTrackpadServer({
     inject,
+    paste = async () => false,
     identity,
     dataFile = DEFAULT_DATA_FILE,
     log = console.log,
@@ -184,8 +197,36 @@ export function createTrackpadServer({
         }).end(body);
     };
 
+    /** Take text or a picture to paste, which is too big for the trackpad connection. */
+    async function receivePaste(req, res) {
+        const answer = (status) => {
+            res.writeHead(status, { 'Cache-Control': 'no-store', Connection: 'close' }).end();
+            req.resume(); // Ignore the rest of a refused upload.
+        };
+        const { host, origin, authorization = '' } = req.headers;
+        const kind = PASTE_KINDS.get(req.headers['content-type']?.split(';')[0]);
+        if (!isLocalAddress(req.socket.remoteAddress) || !isAllowedHost(host) || origin !== `https://${host}`
+            || !store.has(authorization.replace(/^Bearer /, ''))) return answer(403);
+        if (!kind) return answer(415);
+
+        const chunks = [];
+        let size = 0;
+        try {
+            for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+                size += chunk.length;
+                if (size > MAX_PASTE_BYTES) return answer(413);
+                chunks.push(chunk);
+            }
+        } catch {
+            return res.destroy(); // The phone went away.
+        }
+        if (!size) return answer(400);
+        answer(await paste(kind, Buffer.concat(chunks)) ? 204 : 502);
+    }
+
     const servePages = serve(PAGES);
     const server = createHttpsServer({ key: identity.key, cert: identity.cert }, (req, res) => {
+        if (req.method === 'POST' && req.url === '/paste') return receivePaste(req, res);
         servePages(req, res);
         if (req.url === '/' && res.statusCode === 200) onOpened();
     });
@@ -252,11 +293,11 @@ export function createTrackpadServer({
 
                 if (!trusted) {
                     if (message.t === 'auth') {
-                        return store.has(message.token) ? accept({ t: 'ready' }) : refuse('unknown-device');
+                        return store.has(message.token) ? accept({ t: 'ready', version: pageVersion() }) : refuse('unknown-device');
                     }
                     if (message.t === 'pair') {
                         const { token, reason } = pair(message.code);
-                        return token ? accept({ t: 'ready', token }) : refuse(reason);
+                        return token ? accept({ t: 'ready', version: pageVersion(), token }) : refuse(reason);
                     }
                     return connection.close(1008);
                 }
@@ -313,11 +354,11 @@ export function createTrackpadServer({
     };
 }
 
-/** Start the Windows input helper; resolves to a function that takes command lines. */
+/** Start the Windows input helper; resolves to functions that send it commands. */
 export function startInjector({ onExit }) {
     const source = join(HERE, 'injector.cs').replaceAll("'", "''");
     const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-        `$ErrorActionPreference='Stop'; Add-Type -Path '${source}'; [TrackpadInjector]::Run()`],
+        `$ErrorActionPreference='Stop'; Add-Type -Path '${source}' -ReferencedAssemblies System.Windows.Forms, System.Drawing; [TrackpadInjector]::Run()`],
     { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
 
     child.stdin.on('error', () => {}); // Reported through 'exit'.
@@ -325,10 +366,19 @@ export function startInjector({ onExit }) {
     return new Promise((resolve, reject) => {
         child.on('error', reject);
         child.on('exit', () => reject(new Error('The input helper stopped before it was ready.')));
-        child.stdout.once('data', () => resolve({
-            inject: (line) => child.stdin.write(`${line}\n`),
-            stop: () => child.stdin.end(),
-        }));
+        const waiting = []; // The helper answers pastes in order.
+        const inject = (line) => child.stdin.write(`${line}\n`);
+        createInterface({ input: child.stdout }).on('line', (line) => {
+            if (line !== 'ready') return waiting.shift()?.(line === 'ok');
+            resolve({
+                inject,
+                paste: (kind, content) => new Promise((done) => {
+                    waiting.push(done);
+                    inject(`p ${kind} ${content.toString('base64')}`);
+                }),
+                stop: () => child.stdin.end(),
+            });
+        });
     });
 }
 
@@ -378,6 +428,10 @@ async function main() {
 
     let stopping = false;
     let inject = (line) => console.log(`[dry run] ${line}`);
+    let paste = async (kind, content) => {
+        console.log(`[dry run] paste ${kind}, ${content.length} bytes`);
+        return true;
+    };
     if (!values['dry-run']) {
         if (process.platform !== 'win32') throw new Error('Controlling the PC needs Windows. Use --dry-run to try the page.');
         const helper = await startInjector({
@@ -387,7 +441,7 @@ async function main() {
                 process.exit(1);
             },
         });
-        inject = helper.inject;
+        ({ inject, paste } = helper);
     }
 
     const columns = () => (process.stdout.isTTY ? process.stdout.columns : undefined);
@@ -405,6 +459,7 @@ async function main() {
     const interactive = process.stdin.isTTY && process.stdout.isTTY;
     const trackpad = createTrackpadServer({
         inject,
+        paste,
         identity,
         // The phone being set up got through to the encrypted page: now it needs the code.
         onOpened: () => {

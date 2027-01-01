@@ -10,13 +10,15 @@ import { createIdentity } from '../../phone-trackpad/certificate.js';
 import { createTrackpadServer } from '../../phone-trackpad/server.js';
 
 const identity = createIdentity({ addresses: ['127.0.0.1'], label: 'test' });
-let browser, dir, trackpad, port, injected, context, page, errors, cdp;
+let browser, dir, trackpad, port, injected, pasted, context, page, errors, cdp;
 before(async () => { browser = await launchBrowser(); });
 after(async () => { await browser?.close(); });
 
 async function startServer(onPort = 0) {
   trackpad = createTrackpadServer({
-    inject: line => injected.push(line), identity, dataFile: path.join(dir, 'devices.json'), log: () => {},
+    inject: line => injected.push(line), identity,
+    paste: async (kind, content) => { pasted.push([kind, content]); return true; },
+    dataFile: path.join(dir, 'devices.json'), log: () => {},
   });
   port = await trackpad.listen(onPort, '127.0.0.1');
 }
@@ -24,6 +26,7 @@ async function startServer(onPort = 0) {
 beforeEach(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trackpad-'));
   injected = [];
+  pasted = [];
   await startServer();
   // The certificate itself is checked in the unit tests; here the browser does not have it installed.
   context = await newContext(browser, {
@@ -265,4 +268,113 @@ test('the keys stay big enough to hit while the phone keyboard takes half the sc
   await page.tap('#keyboard-hide');
   assert.equal(await page.locator('#keyboard').isVisible(), false);
   assert.equal(await page.locator('#buttons').isVisible(), true);
+});
+
+test('Paste types one line, and sends longer text and pictures to the PC clipboard', async () => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: `https://127.0.0.1:${port}` });
+  const copy = text => page.evaluate(t => navigator.clipboard.writeText(t), text);
+  await page.tap('#keyboard-toggle');
+  await copy('one line');
+  await page.tap('#paste');
+  await until(() => injected.length, 'the typed line');
+  assert.deepEqual([injected, pasted], [['t one line'], []]);
+
+  await copy('two\nlines');
+  await page.tap('#paste');
+  await until(() => pasted.length === 1, 'the pasted text');
+  // Windows gives the copied line break back as \r\n.
+  assert.deepEqual([pasted[0][0], pasted[0][1].toString().replace('\r', '')], ['text', 'two\nlines']);
+  await page.locator('#note', { hasText: 'Pasted.' }).waitFor();
+
+  await page.evaluate(async () => {
+    const canvas = Object.assign(document.createElement('canvas'), { width: 3, height: 2 });
+    canvas.getContext('2d').fillRect(0, 0, 3, 2);
+    const png = await new Promise(resolve => { canvas.toBlob(resolve, 'image/png'); });
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+  });
+  await page.tap('#paste');
+  await until(() => pasted.length === 2, 'the picture');
+  assert.equal(pasted[1][0], 'image');
+  assert.equal(pasted[1][1].toString('latin1', 1, 4), 'PNG');
+  assert.deepEqual([pasted[1][1].readUInt32BE(16), pasted[1][1].readUInt32BE(20)], [3, 2]);
+  assert.equal(injected.length, 1, 'nothing else was typed');
+});
+
+test('Paste explains a refused clipboard, and pasting into the text box still works', async () => {
+  await page.tap('#keyboard-toggle');
+  await page.evaluate(() => {
+    navigator.clipboard.read = async () => { throw new DOMException('no', 'NotAllowedError'); };
+  });
+  await page.tap('#paste');
+  await page.locator('#note', { hasText: 'Allow clipboard access' }).waitFor();
+  await page.evaluate(() => { navigator.clipboard.read = async () => [{ types: ['text/html'] }]; });
+  await page.tap('#paste');
+  await page.locator('#note', { hasText: '(text/html)' }).waitFor();
+  await page.evaluate(() => { navigator.clipboard.read = async () => []; });
+  await page.tap('#paste');
+  await page.locator('#note', { hasText: '(empty)' }).waitFor();
+
+  const pasteInto = text => page.evaluate(t => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', t);
+    const event = new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true });
+    return document.getElementById('typed').dispatchEvent(event); // False when the page took it over.
+  }, text);
+  assert.equal(await pasteInto('one line'), true);
+  assert.equal(await pasteInto('two\nlines'), false);
+  await until(() => pasted.length === 1, 'the pasted text');
+  assert.equal(pasted[0][1].toString(), 'two\nlines');
+});
+
+test('Photo converts a picture to PNG, shrinks a huge one, and explains one it cannot open', async () => {
+  const draw = (width, height, type = 'image/jpeg') => page.evaluate(([w, h, t]) => {
+    const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+    canvas.getContext('2d').fillRect(0, 0, w, h);
+    return canvas.toDataURL(t).split(',')[1];
+  }, [width, height, type]);
+  const choose = async (base64, name = 'photo.jpg', mimeType = 'image/jpeg') => {
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.tap('#photo')]);
+    await chooser.setFiles({ name, mimeType, buffer: Buffer.from(base64, 'base64') });
+  };
+  const size = png => [png.toString('latin1', 1, 4), png.readUInt32BE(16), png.readUInt32BE(20)];
+  await page.tap('#keyboard-toggle');
+  const small = await draw(30, 20);
+  await choose(small);
+  await until(() => pasted.length === 1, 'the photo');
+  await choose(small); // The same one again.
+  await until(() => pasted.length === 2, 'the photo again');
+  await choose(await draw(6000, 3000));
+  await until(() => pasted.length === 3, 'the huge photo');
+  await choose(await draw(6000, 3000, 'image/png'), 'drawing.png', 'image/png');
+  await until(() => pasted.length === 4, 'the huge PNG');
+  assert.deepEqual(pasted.map(([kind, png]) => [kind, ...size(png)]),
+    [['image', 'PNG', 30, 20], ['image', 'PNG', 30, 20], ['image', 'PNG', 4000, 2000], ['image', 'PNG', 4000, 2000]]);
+
+  await choose('bm90IGEgcGljdHVyZQ==');
+  await page.locator('#note', { hasText: 'can’t open that picture' }).waitFor();
+  assert.equal(pasted.length, 4);
+});
+
+test('an open page reloads itself after an update, but not after an ordinary reconnect', async () => {
+  let version = 'old';
+  await page.routeWebSocket(/^wss:/, ws => {
+    const server = ws.connectToServer();
+    ws.onMessage(message => server.send(message));
+    server.onMessage(message => ws.send(message.replace(/"version":"\w+"/, `"version":"${version}"`)));
+  });
+  const restart = async () => {
+    const samePort = port;
+    await trackpad.close();
+    await page.waitForSelector('#status[data-state=offline]');
+    await startServer(samePort);
+    await page.waitForSelector('#status[data-state=connected]');
+  };
+  await page.reload();
+  await page.waitForSelector('#status[data-state=connected]');
+  await page.evaluate(() => { document.body.dataset.sameLoad = 'yes'; });
+  await restart();
+  assert.equal(await page.locator('body[data-same-load]').count(), 1);
+  version = 'new';
+  await restart();
+  await page.waitForSelector('body:not([data-same-load]) #status[data-state=connected]');
 });
